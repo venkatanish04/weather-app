@@ -5,10 +5,12 @@ import torch.nn as nn
 import torch.optim as optim
 
 from torchvision import datasets, transforms, models
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, Subset, TensorDataset
 from sklearn.metrics import classification_report
 
 DATASET_PATH = Path(__file__).resolve().parent.parent / "Multi-class Weather Dataset"
+TRAIN_PERCENT = 0.80
+DATA_PERCENT = 0.20
 BATCH_SIZE = 32
 EPOCHS = 3
 LR = 0.001
@@ -34,7 +36,9 @@ def load_data():
     train_indices, test_indices = [], []
     for indices in class_indices:
         permutation = torch.randperm(len(indices), generator=generator).tolist()
-        split_index = int(0.8 * len(indices))
+        split_index = int(
+            TRAIN_PERCENT / (TRAIN_PERCENT + DATA_PERCENT) * len(indices)
+        )
         train_indices.extend(indices[position] for position in permutation[:split_index])
         test_indices.extend(indices[position] for position in permutation[split_index:])
 
@@ -55,9 +59,9 @@ def load_data():
     return train_loader, test_loader, dataset.classes
 
 
-def build_model(num_classes):
+def build_model(num_classes, pretrained=True):
     model = models.resnet18(
-        weights=models.ResNet18_Weights.DEFAULT
+        weights=models.ResNet18_Weights.DEFAULT if pretrained else None
     )
     for param in model.parameters():
         param.requires_grad = False
@@ -71,16 +75,34 @@ def build_model(num_classes):
     return model, criterion, optimizer
 
 
+def _cache_features(model, data_loader):
+    backbone = nn.Sequential(*list(model.children())[:-1]).to(DEVICE)
+    backbone.eval()
+    features, labels = [], []
+    with torch.no_grad():
+        for images, batch_labels in data_loader:
+            features.append(backbone(images.to(DEVICE)).flatten(1).cpu())
+            labels.append(batch_labels.cpu())
+
+    return TensorDataset(torch.cat(features), torch.cat(labels))
+
+
 def train_model(model, train_loader, criterion, optimizer):
+    cached_dataset = _cache_features(model, train_loader)
+    cached_loader = DataLoader(
+        cached_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+    )
     losses, accuracies = [], []
     for epoch in range(EPOCHS):
         total_loss = 0
         correct = 0
         total = 0
-        for images, labels in train_loader:
-            images = images.to(DEVICE)
+        for features, labels in cached_loader:
+            features = features.to(DEVICE)
             labels = labels.to(DEVICE)
-            outputs = model(images)
+            outputs = model.fc(features)
             loss = criterion(outputs, labels)
             optimizer.zero_grad()
             loss.backward()

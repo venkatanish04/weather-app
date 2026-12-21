@@ -1,19 +1,40 @@
+import hashlib
 import importlib
+import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from threading import Lock
 
-from flask import Flask, jsonify, send_from_directory, url_for
+from flask import Flask, jsonify, request, send_from_directory, url_for
 
 from .Perceptron_and import perceptron as and_perceptron
 from .Perceptron_or import perceptron as or_perceptron
 
 app = Flask(__name__)
+MAX_IMAGE_SIZE = 10 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_SIZE + 64 * 1024
 
 INPUTS = ((0, 0), (0, 1), (1, 0), (1, 1))
 CHARTS_DIR = Path(__file__).resolve().parent.parent / "static" / "charts"
+PREDICTION_MODEL_CONFIG = {
+    "ann": ("ann", "ANN"),
+    "cnn": ("cnn", "CNN"),
+    "resnet18": ("resnet18", "ResNet"),
+    "efficientnet": ("efficientnet", "EfficientNet"),
+    "convnext": ("convnext", "ConvNext"),
+    "lstm": ("lstm", "LSTM"),
+    "gru": ("gru", "GRU"),
+}
+PREDICTION_MODEL_CACHE = {}
+PREDICTION_MODEL_LOCK = Lock()
+MODEL_CACHE_DIR = Path(__file__).resolve().parent.parent / ".model-cache"
+MODEL_CACHE_VERSION = 1
+TRANSFER_MODEL_KEYS = {"resnet18", "efficientnet", "convnext"}
+MODEL_CHECKPOINT_LOCKS = {}
+MODEL_CHECKPOINT_LOCKS_GUARD = Lock()
 
 
 def _get_pyplot():
@@ -200,6 +221,335 @@ def health():
     return jsonify({"status": "ok"})
 
 
+def _model_training_signature(model_module, class_names):
+    digest = hashlib.sha256()
+    digest.update(f"{MODEL_CACHE_VERSION}:{class_names}".encode("utf-8"))
+    module_path = Path(model_module.__file__)
+    digest.update(module_path.read_bytes())
+
+    dataset_path = Path(model_module.DATASET_PATH)
+    for image_path in sorted(dataset_path.rglob("*")):
+        if image_path.is_file():
+            file_stat = image_path.stat()
+            digest.update(
+                f"{image_path.relative_to(dataset_path).as_posix()}:"
+                f"{file_stat.st_mtime_ns}:{file_stat.st_size}".encode("utf-8")
+            )
+    return digest.hexdigest()
+
+
+def _save_model_checkpoint(
+    checkpoint_path,
+    model,
+    signature,
+    losses,
+    accuracies,
+    test_features,
+    test_labels,
+):
+    import torch
+
+    MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    temporary_path = checkpoint_path.with_name(
+        f".{checkpoint_path.stem}.{os.getpid()}.tmp"
+    )
+    torch_state = {
+        name: tensor.detach().cpu()
+        for name, tensor in model.state_dict().items()
+    }
+    torch.save(
+        {
+            "signature": signature,
+            "state_dict": torch_state,
+            "losses": losses,
+            "accuracies": accuracies,
+            "test_features": test_features,
+            "test_labels": test_labels,
+        },
+        temporary_path,
+    )
+    temporary_path.replace(checkpoint_path)
+
+
+def _load_or_train_model(
+    model_key,
+    model_module,
+    class_names,
+    train_loader,
+    test_loader,
+):
+    import torch
+
+    signature = _model_training_signature(model_module, class_names)
+    checkpoint_path = MODEL_CACHE_DIR / f"{model_key}.pt"
+    with MODEL_CHECKPOINT_LOCKS_GUARD:
+        model_lock = MODEL_CHECKPOINT_LOCKS.setdefault(model_key, Lock())
+
+    with model_lock:
+        checkpoint = None
+        if checkpoint_path.is_file():
+            checkpoint = torch.load(
+                checkpoint_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+
+        if (
+            isinstance(checkpoint, dict)
+            and checkpoint.get("signature") == signature
+            and isinstance(checkpoint.get("state_dict"), dict)
+        ):
+            built_model = (
+                model_module.build_model(
+                    len(class_names),
+                    pretrained=False,
+                )
+                if model_key in TRANSFER_MODEL_KEYS
+                else model_module.build_model(len(class_names))
+            )
+            model = (
+                built_model[0]
+                if isinstance(built_model, tuple)
+                else built_model
+            )
+            model.to(model_module.DEVICE)
+            model.load_state_dict(checkpoint["state_dict"])
+            losses = checkpoint["losses"]
+            accuracies = checkpoint["accuracies"]
+            test_features = checkpoint.get("test_features")
+            test_labels = checkpoint.get("test_labels")
+        else:
+            built_model = (
+                model_module.build_model(
+                    len(class_names),
+                    pretrained=True,
+                )
+                if model_key in TRANSFER_MODEL_KEYS
+                else model_module.build_model(len(class_names))
+            )
+            model = (
+                built_model[0]
+                if isinstance(built_model, tuple)
+                else built_model
+            )
+            model.to(model_module.DEVICE)
+
+            if model_key in {"ann", "cnn"}:
+                losses, accuracies = model_module.train(model, train_loader)
+            else:
+                _, criterion, optimizer = built_model
+                losses, accuracies = model_module.train_model(
+                    model,
+                    train_loader,
+                    criterion,
+                    optimizer,
+                )
+
+            test_features = None
+            test_labels = None
+            if model_key in TRANSFER_MODEL_KEYS:
+                cached_test_data = model_module._cache_features(
+                    model,
+                    test_loader,
+                )
+                test_features, test_labels = cached_test_data.tensors
+
+            _save_model_checkpoint(
+                checkpoint_path,
+                model,
+                signature,
+                losses,
+                accuracies,
+                test_features,
+                test_labels,
+            )
+
+        if (
+            model_key in TRANSFER_MODEL_KEYS
+            and (test_features is None or test_labels is None)
+        ):
+            cached_test_data = model_module._cache_features(model, test_loader)
+            test_features, test_labels = cached_test_data.tensors
+            _save_model_checkpoint(
+                checkpoint_path,
+                model,
+                signature,
+                losses,
+                accuracies,
+                test_features,
+                test_labels,
+            )
+
+    return model, losses, accuracies, test_features, test_labels
+
+
+def _evaluate_transfer_features(
+    model_key,
+    model,
+    features,
+    labels,
+    batch_size,
+    device,
+):
+    import torch
+
+    if model_key == "resnet18":
+        classifier = model.fc
+    elif model_key == "efficientnet":
+        classifier = model.classifier[1]
+    else:
+        classifier = model.classifier[2]
+    predictions = []
+    model.eval()
+    with torch.no_grad():
+        for start in range(0, len(labels), batch_size):
+            batch_features = features[start : start + batch_size].to(device)
+            predictions.append(classifier(batch_features).argmax(1).cpu())
+    return torch.cat(predictions), labels
+
+
+def _get_prediction_model(model_key):
+    import torch
+
+    if model_key in PREDICTION_MODEL_CACHE:
+        return PREDICTION_MODEL_CACHE[model_key]
+
+    with PREDICTION_MODEL_LOCK:
+        if model_key in PREDICTION_MODEL_CACHE:
+            return PREDICTION_MODEL_CACHE[model_key]
+
+        module_name, display_name = PREDICTION_MODEL_CONFIG[model_key]
+        model_module = importlib.import_module(
+            f".{module_name}", package=__package__
+        )
+        if not Path(model_module.DATASET_PATH).is_dir():
+            raise FileNotFoundError(
+                f"Dataset directory not found: {model_module.DATASET_PATH}"
+            )
+
+        torch.manual_seed(42)
+        train_loader, _, class_names = model_module.load_data()
+        image_transform = train_loader.dataset.dataset.transform
+        if module_name == "ann":
+            import numpy as np
+
+            np.random.seed(42)
+            model = model_module.build_model(len(class_names)).to(
+                model_module.DEVICE
+            )
+            model_module.train(model, train_loader)
+        elif module_name == "cnn":
+            model = model_module.build_model(len(class_names)).to(
+                model_module.DEVICE
+            )
+            checkpoint_path = (
+                Path(__file__).resolve().parent.parent / "weather_cnn.pth"
+            )
+            if checkpoint_path.is_file():
+                model.load_state_dict(
+                    torch.load(
+                        checkpoint_path,
+                        map_location=model_module.DEVICE,
+                        weights_only=True,
+                    )
+                )
+            else:
+                model_module.train(model, train_loader)
+        else:
+            model, criterion, optimizer = model_module.build_model(
+                len(class_names)
+            )
+            model.to(model_module.DEVICE)
+            model_module.train_model(
+                model,
+                train_loader,
+                criterion,
+                optimizer,
+            )
+
+        model.eval()
+        loaded_model = {
+            "model": model,
+            "classes": class_names,
+            "transform": image_transform,
+            "device": model_module.DEVICE,
+            "name": display_name,
+        }
+        PREDICTION_MODEL_CACHE[model_key] = loaded_model
+        return loaded_model
+
+
+@app.post("/api/predict-image")
+def predict_image():
+    from PIL import Image, UnidentifiedImageError
+
+    model_key = request.form.get("model", "")
+    if model_key not in PREDICTION_MODEL_CONFIG:
+        return jsonify({"error": "Select a supported weather model"}), 400
+
+    uploaded_image = request.files.get("image")
+    if uploaded_image is None or not uploaded_image.filename:
+        return jsonify({"error": "Choose an image to classify"}), 400
+    uploaded_image.stream.seek(0, 2)
+    if uploaded_image.stream.tell() > MAX_IMAGE_SIZE:
+        return jsonify({"error": "The image must be 10 MB or smaller"}), 413
+    uploaded_image.stream.seek(0)
+
+    try:
+        with Image.open(uploaded_image.stream) as opened_image:
+            if opened_image.width * opened_image.height > 25_000_000:
+                return jsonify({"error": "The image dimensions are too large"}), 400
+            image = opened_image.convert("RGB")
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError):
+        return jsonify({"error": "The uploaded file is not a valid image"}), 400
+
+    try:
+        prediction_model = _get_prediction_model(model_key)
+    except ModuleNotFoundError as error:
+        return jsonify(
+            {
+                "error": (
+                    f"Missing dependency '{error.name}'. "
+                    "Install the project requirements and try again."
+                )
+            }
+        ), 503
+    except FileNotFoundError as error:
+        return jsonify({"error": str(error)}), 404
+
+    import torch
+
+    image_tensor = prediction_model["transform"](image).unsqueeze(0)
+    image_tensor = image_tensor.to(prediction_model["device"])
+    with torch.no_grad():
+        probabilities = torch.softmax(
+            prediction_model["model"](image_tensor), dim=1
+        )[0].cpu()
+
+    predicted_index = int(probabilities.argmax().item())
+    return jsonify(
+        {
+            "model": prediction_model["name"],
+            "predicted_class": prediction_model["classes"][predicted_index],
+            "confidence": float(probabilities[predicted_index].item()),
+            "probabilities": [
+                {
+                    "class_name": class_name,
+                    "probability": float(probability.item()),
+                }
+                for class_name, probability in zip(
+                    prediction_model["classes"], probabilities
+                )
+            ],
+        }
+    )
+
+
+@app.errorhandler(413)
+def request_entity_too_large(_error):
+    return jsonify({"error": "The image must be 10 MB or smaller"}), 413
+
+
 @app.get("/api/perceptron/and")
 def and_operation():
     rows = [
@@ -379,19 +729,27 @@ def _run_transfer_model(module_name, display_name):
 
     torch.manual_seed(42)
     train_loader, test_loader, class_names = model_module.load_data()
+    model, losses, accuracies, test_features, test_labels = _load_or_train_model(
+        module_name,
+        model_module,
+        class_names,
+        train_loader,
+        test_loader,
+    )
     if module_name == "cnn":
-        model = model_module.build_model(len(class_names)).to(model_module.DEVICE)
-        losses, accuracies = model_module.train(model, train_loader)
         predictions, labels, _ = model_module.evaluate(
             model, test_loader, class_names
         )
-    else:
-        model, criterion, optimizer = model_module.build_model(len(class_names))
-        model.to(model_module.DEVICE)
-        losses, accuracies = model_module.train_model(
-            model, train_loader, criterion, optimizer
+    elif module_name in TRANSFER_MODEL_KEYS:
+        predictions, labels = _evaluate_transfer_features(
+            module_name,
+            model,
+            test_features,
+            test_labels,
+            model_module.BATCH_SIZE,
+            model_module.DEVICE,
         )
-
+    else:
         prediction_batches, label_batches = [], []
         model.eval()
         with torch.no_grad():
@@ -451,12 +809,12 @@ def resnet18():
 
 @app.get("/api/convnext")
 def convnext():
-    return _run_transfer_model("convnext", "ConvNeXt-Tiny")
+    return _run_transfer_model("convnext", "ConvNext")
 
 
 @app.get("/api/efficientnet")
 def efficientnet():
-    return _run_transfer_model("efficientnet", "EfficientNet-B0")
+    return _run_transfer_model("efficientnet", "EfficientNet")
 
 
 @app.get("/api/cnn")
@@ -464,8 +822,17 @@ def cnn():
     return _run_transfer_model("cnn", "CNN")
 
 
-@app.get("/api/ann")
-def ann():
+@app.get("/api/lstm")
+def lstm():
+    return _run_transfer_model("lstm", "LSTM")
+
+
+@app.get("/api/gru")
+def gru():
+    return _run_transfer_model("gru", "GRU")
+
+
+def _run_ann_model():
     try:
         import numpy as np
         import torch
@@ -494,8 +861,13 @@ def ann():
     torch.manual_seed(42)
     np.random.seed(42)
     train_loader, test_loader, class_names = ann_model.load_data()
-    model = ann_model.build_model(len(class_names)).to(ann_model.DEVICE)
-    losses, accuracies = ann_model.train(model, train_loader)
+    model, losses, accuracies, _, _ = _load_or_train_model(
+        "ann",
+        ann_model,
+        class_names,
+        train_loader,
+        test_loader,
+    )
     predictions, labels = ann_model.evaluate(model, test_loader, class_names)
 
     actual = labels.numpy()
@@ -631,6 +1003,11 @@ def ann():
             "chart_urls": chart_urls,
         }
     )
+
+
+@app.get("/api/ann")
+def ann():
+    return _run_ann_model()
 
 
 if __name__ == "__main__":
