@@ -28,6 +28,7 @@ type ModelSelection =
   | 'cnn'
   | 'lstm'
   | 'gru'
+  | 'rnn'
 
 type ImagePredictionResult = {
   model: string
@@ -188,11 +189,34 @@ type VisionModelResult = ClassificationSummary & {
   }
 }
 
+type RnnPredictionRow = {
+  index: number
+  actual: number
+  predicted: number
+}
+
+type RnnResult = {
+  model: string
+  sequence_length: number
+  total_records: number
+  train_records: number
+  test_records: number
+  epochs: number
+  recent_values: number[]
+  next_temperature: number
+  mse: number
+  rmse: number
+  mae: number
+  predictions: RnnPredictionRow[]
+  chart_url: string
+}
+
 type ModelResult =
   | { kind: 'operation'; data: OperationResult }
   | { kind: 'xor'; data: XorResult }
   | { kind: 'ann'; data: AnnResult }
   | { kind: 'vision'; data: VisionModelResult }
+  | { kind: 'rnn'; data: RnnResult }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -337,6 +361,33 @@ function isVisionModelResult(value: unknown): value is VisionModelResult {
     Object.values(value.classification_report).every(
       (metrics: unknown) =>
         typeof metrics === 'number' || isClassMetrics(metrics),
+    )
+  )
+}
+
+function isRnnResult(value: unknown): value is RnnResult {
+  return (
+    isRecord(value) &&
+    typeof value.model === 'string' &&
+    typeof value.sequence_length === 'number' &&
+    typeof value.total_records === 'number' &&
+    typeof value.train_records === 'number' &&
+    typeof value.test_records === 'number' &&
+    typeof value.epochs === 'number' &&
+    Array.isArray(value.recent_values) &&
+    value.recent_values.every((item: unknown) => typeof item === 'number') &&
+    typeof value.next_temperature === 'number' &&
+    typeof value.mse === 'number' &&
+    typeof value.rmse === 'number' &&
+    typeof value.mae === 'number' &&
+    typeof value.chart_url === 'string' &&
+    Array.isArray(value.predictions) &&
+    value.predictions.every(
+    (row: unknown) =>
+      isRecord(row) &&
+      typeof row.index === 'number' &&
+      typeof row.actual === 'number' &&
+      typeof row.predicted === 'number',
     )
   )
 }
@@ -528,6 +579,7 @@ const modelNames: Record<ModelSelection, string> = {
   cnn: 'CNN',
   lstm: 'LSTM',
   gru: 'GRU',
+  rnn: 'RNN',
 }
 
 const modelCategories: Record<ModelSelection, string> = {
@@ -541,6 +593,7 @@ const modelCategories: Record<ModelSelection, string> = {
   cnn: 'Neural Networks',
   lstm: 'Sequential Models',
   gru: 'Sequential Models',
+  rnn: 'Sequential Models',
 }
 
 const modelSelections: ModelSelection[] = [
@@ -552,9 +605,79 @@ const modelSelections: ModelSelection[] = [
   'convnext',
   'efficientnet',
   'cnn',
+  'rnn',
   'lstm',
   'gru',
 ]
+
+const totalWeatherImages = 1125
+
+const weatherStats = [
+  {
+    id: 'total',
+    label: 'Total Images',
+    count: totalWeatherImages,
+    footnote: 'Across 4 weather classes',
+  },
+  { id: 'cloudy', label: 'Cloudy', count: 300, footnote: 'labeled images' },
+  { id: 'rain', label: 'Rain', count: 215, footnote: 'labeled images' },
+  { id: 'shine', label: 'Shine', count: 253, footnote: 'labeled images' },
+  { id: 'sunrise', label: 'Sunrise', count: 357, footnote: 'labeled images' },
+] as const
+
+type WeatherStatId = (typeof weatherStats)[number]['id']
+
+type SidebarIconName = 'home' | 'image' | 'logic' | 'network' | 'sequence'
+
+function SidebarIcon({ name }: { name: SidebarIconName }) {
+  return (
+    <svg
+      aria-hidden="true"
+      className="sidebar-icon"
+      fill="none"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="1.7"
+      viewBox="0 0 24 24"
+    >
+      {name === 'home' && (
+        <path d="m3.5 10 8.5-7 8.5 7v9.5a1 1 0 0 1-1 1h-5.5v-6h-4v6H4.5a1 1 0 0 1-1-1z" />
+      )}
+      {name === 'image' && (
+        <>
+          <rect height="16" rx="2" width="18" x="3" y="4" />
+          <circle cx="8.5" cy="9" r="1.5" />
+          <path d="m4 17 5-5 3.5 3.5 2.5-2.5 5 5" />
+        </>
+      )}
+      {name === 'logic' && (
+        <>
+          <circle cx="6" cy="12" r="2" />
+          <circle cx="18" cy="6" r="2" />
+          <circle cx="18" cy="18" r="2" />
+          <path d="m8 11 8-4M8 13l8 4" />
+        </>
+      )}
+      {name === 'network' && (
+        <>
+          <circle cx="12" cy="5" r="2" />
+          <circle cx="5" cy="18" r="2" />
+          <circle cx="12" cy="18" r="2" />
+          <circle cx="19" cy="18" r="2" />
+          <path d="m11 7-5 9m7-9 5 9m-6-9v7" />
+        </>
+      )}
+      {name === 'sequence' && (
+        <>
+          <path d="M4 12h15m-4-4 4 4-4 4" />
+          <circle cx="5" cy="6" r="1.5" />
+          <circle cx="5" cy="18" r="1.5" />
+        </>
+      )}
+    </svg>
+  )
+}
 
 function App() {
   const [isModelOpen, setIsModelOpen] = useState(false)
@@ -565,6 +688,8 @@ function App() {
   )
   const [isImagePredictionSelected, setIsImagePredictionSelected] =
     useState(false)
+  const [selectedWeatherStat, setSelectedWeatherStat] =
+    useState<WeatherStatId | null>(null)
   const [predictionModel, setPredictionModel] =
     useState<PredictionModel>('cnn')
   const [selectedImage, setSelectedImage] = useState<File | null>(null)
@@ -623,6 +748,7 @@ function App() {
         cnn: '/api/cnn',
         lstm: '/api/lstm',
         gru: '/api/gru',
+        rnn: '/api/rnn',
       }
       const response = await fetch(endpoints[model])
       const payload: unknown = await response.json()
@@ -648,6 +774,13 @@ function App() {
         }
         if (requestId === modelTestRequestId.current) {
           setResult({ kind: 'xor', data: payload })
+        }
+      } else if (model === 'rnn') {
+        if (!isRnnResult(payload)) {
+          throw new Error('The server returned an invalid RNN result')
+        }
+        if (requestId === modelTestRequestId.current) {
+          setResult({ kind: 'rnn', data: payload })
         }
       } else if (model === 'ann') {
         if (!isAnnResult(payload)) {
@@ -797,18 +930,49 @@ function App() {
   const selectedPredictionModelName =
     predictionModels.find((model) => model.id === predictionModel)?.name ??
     predictionModel
+  const selectedWeatherStatDetails =
+    weatherStats.find((stat) => stat.id === selectedWeatherStat) ?? null
+  const selectedWeatherStatShare = selectedWeatherStatDetails
+    ? (
+        (selectedWeatherStatDetails.count / totalWeatherImages) *
+        100
+      ).toFixed(1)
+    : null
+  const selectedWeatherStatDescription = selectedWeatherStatDetails
+    ? selectedWeatherStatDetails.id === 'total'
+      ? `${selectedWeatherStatDetails.count.toLocaleString()} labeled images across four weather classes.`
+      : `${selectedWeatherStatDetails.count.toLocaleString()} labeled images make up ${selectedWeatherStatShare}% of the dataset.`
+    : null
 
   return (
     <div className="app-layout">
       <aside className="sidebar">
         <a className="brand" href="#home">
           <span aria-hidden="true" className="brand-icon">
-            W
+            <svg fill="none" viewBox="0 0 32 32">
+              <path
+                d="M9.2 23.2h13.2a5.1 5.1 0 0 0 .5-10.2 7.1 7.1 0 0 0-13.6 1.3 4.5 4.5 0 0 0-.1 8.9Z"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="2"
+              />
+              <path
+                d="M22.5 5.5v3m5-1-2.1 2.1m3.1 2h-3"
+                stroke="currentColor"
+                strokeLinecap="round"
+                strokeWidth="2"
+              />
+            </svg>
           </span>
-          Weather
+          <span className="brand-copy">
+            <strong>WeatherLab</strong>
+            <small>MODEL STUDIO</small>
+          </span>
         </a>
 
-        <nav aria-label="Main navigation" className="sidebar-nav">
+        <nav aria-label="Primary navigation" className="sidebar-nav">
+          <p className="sidebar-section-label">Workspace</p>
           <button
             aria-current={
               selectedModel === null && !isImagePredictionSelected
@@ -819,9 +983,7 @@ function App() {
             onClick={showHome}
             type="button"
           >
-            <span aria-hidden="true" className="sidebar-icon">
-              ⌂
-            </span>
+            <SidebarIcon name="home" />
             <span>Home</span>
           </button>
           <button
@@ -830,20 +992,19 @@ function App() {
             onClick={showImagePrediction}
             type="button"
           >
-            <span aria-hidden="true" className="sidebar-icon">
-              ▧
-            </span>
+            <SidebarIcon name="image" />
             <span>Image Prediction</span>
           </button>
+          <p className="sidebar-section-label model-section-label">
+            Model library
+          </p>
           <button
             aria-expanded={isModelOpen}
             className={`sidebar-link parent-link${isModelOpen ? ' expanded' : ''}`}
             onClick={() => setIsModelOpen((open) => !open)}
             type="button"
           >
-            <span aria-hidden="true" className="sidebar-icon">
-              ◉
-            </span>
+            <SidebarIcon name="logic" />
             <span>Perceptron</span>
             <span aria-hidden="true" className="dropdown-chevron">
               {isModelOpen ? '⌄' : '›'}
@@ -855,7 +1016,7 @@ function App() {
               <button
                 aria-current={selectedModel === 'and' ? 'page' : undefined}
                 className={`sidebar-link submenu-link${selectedModel === 'and' ? ' active' : ''}`}
-                  onClick={() => selectModel('and')}
+                onClick={() => selectModel('and')}
                 type="button"
               >
                 AND operation
@@ -885,9 +1046,7 @@ function App() {
             onClick={() => setIsNeuralNetworksOpen((open) => !open)}
             type="button"
           >
-            <span aria-hidden="true" className="sidebar-icon">
-              ◉
-            </span>
+            <SidebarIcon name="network" />
             <span>Neural Networks</span>
             <span aria-hidden="true" className="dropdown-chevron">
               {isNeuralNetworksOpen ? '⌄' : '›'}
@@ -945,9 +1104,7 @@ function App() {
             onClick={() => setIsSequentialModelsOpen((open) => !open)}
             type="button"
           >
-            <span aria-hidden="true" className="sidebar-icon">
-              ◉
-            </span>
+            <SidebarIcon name="sequence" />
             <span>Sequential Models</span>
             <span aria-hidden="true" className="dropdown-chevron">
               {isSequentialModelsOpen ? '⌄' : '›'}
@@ -956,6 +1113,14 @@ function App() {
 
           {isSequentialModelsOpen && (
             <div className="submenu">
+              <button
+                aria-current={selectedModel === 'rnn' ? 'page' : undefined}
+                className={`sidebar-link submenu-link${selectedModel === 'rnn' ? ' active' : ''}`}
+                onClick={() => selectModel('rnn')}
+                type="button"
+              >
+                RNN
+              </button>
               <button
                 aria-current={selectedModel === 'lstm' ? 'page' : undefined}
                 className={`sidebar-link submenu-link${selectedModel === 'lstm' ? ' active' : ''}`}
@@ -975,6 +1140,7 @@ function App() {
             </div>
           )}
         </nav>
+
       </aside>
 
       <main className="content" id="home">
@@ -1259,36 +1425,77 @@ function App() {
           {!selectedModel && !isImagePredictionSelected && (
             <div className="home-page">
               <div className="home-heading">
-                <h1>Weather Model Dashboard</h1>
-                <p>Choose a model to view its results.</p>
+                <div className="home-heading-copy">
+                  <p className="eyebrow">WEATHER INTELLIGENCE</p>
+                  <h1>Weather model dashboard</h1>
+                  <p>
+                    Explore your dataset and compare machine-learning models.
+                  </p>
+                </div>
+                <button
+                  className="home-predict-button"
+                  onClick={showImagePrediction}
+                  type="button"
+                >
+                  <SidebarIcon name="image" />
+                  Analyze an image
+                </button>
               </div>
               <section aria-label="Weather dataset summary" className="home-stats">
-                <article className="home-stat-card home-stat-total">
-                  <span>Total Images</span>
-                  <strong>1125</strong>
-                  <p>Across 4 weather classes</p>
-                </article>
-                <article className="home-stat-card">
-                  <span>Cloudy</span>
-                  <strong>300</strong>
-                  <p>labeled images</p>
-                </article>
-                <article className="home-stat-card">
-                  <span>Rain</span>
-                  <strong>215</strong>
-                  <p>labeled images</p>
-                </article>
-                <article className="home-stat-card">
-                  <span>Shine</span>
-                  <strong>253</strong>
-                  <p>labeled images</p>
-                </article>
-                <article className="home-stat-card">
-                  <span>Sunrise</span>
-                  <strong>357</strong>
-                  <p>labeled images</p>
-                </article>
+                {weatherStats.map((stat) => (
+                  <button
+                    aria-pressed={selectedWeatherStat === stat.id}
+                    className={`home-stat-card${stat.id === 'total' ? ' home-stat-total' : ''}${selectedWeatherStat === stat.id ? ' selected' : ''}`}
+                    key={stat.id}
+                    onClick={() =>
+                      setSelectedWeatherStat((current) =>
+                        current === stat.id ? null : stat.id,
+                      )
+                    }
+                    type="button"
+                  >
+                    <span className="home-stat-top">
+                      <span className="home-stat-label">{stat.label}</span>
+                      <span aria-hidden="true" className="home-stat-arrow">
+                        {selectedWeatherStat === stat.id ? '−' : '+'}
+                      </span>
+                    </span>
+                    <strong>{stat.count.toLocaleString()}</strong>
+                    <span className="home-stat-footnote">{stat.footnote}</span>
+                  </button>
+                ))}
               </section>
+              {selectedWeatherStatDetails && (
+                <section
+                  aria-labelledby="home-stat-detail-title"
+                  aria-live="polite"
+                  className="home-stat-detail"
+                >
+                  <div className="home-stat-detail-copy">
+                    <p className="eyebrow">DATASET INSIGHT</p>
+                    <h2 id="home-stat-detail-title">
+                      {selectedWeatherStatDetails.label}
+                    </h2>
+                    <p>{selectedWeatherStatDescription}</p>
+                  </div>
+                  <div className="home-stat-detail-action">
+                    <span>
+                      {selectedWeatherStatShare}
+                      <small>% of dataset</small>
+                    </span>
+                    <button onClick={showImagePrediction} type="button">
+                      Try image prediction <span aria-hidden="true">→</span>
+                    </button>
+                  </div>
+                </section>
+              )}
+              <div className="model-library-heading">
+                <div>
+                  <p className="eyebrow">MODEL LIBRARY</p>
+                  <h2>Explore models</h2>
+                </div>
+                <span>{modelSelections.length} experiments</span>
+              </div>
               <div className="model-card-grid">
                 {modelSelections.map((model) => (
                   <button
@@ -1297,13 +1504,21 @@ function App() {
                     onClick={() => selectModel(model)}
                     type="button"
                   >
+                    <span className="model-card-top">
+                      <span aria-hidden="true" className="model-card-symbol">
+                        {modelNames[model].slice(0, 1)}
+                      </span>
+                      <span aria-hidden="true" className="model-card-arrow">
+                        ↗
+                      </span>
+                    </span>
                     <span className="model-card-category">
                       {modelCategories[model]}
                     </span>
-                    <strong>
-                      {modelNames[model]}
-                    </strong>
-                    <span className="model-card-action">View results →</span>
+                    <strong>{modelNames[model]}</strong>
+                    <span className="model-card-action">
+                      Open model <span aria-hidden="true">→</span>
+                    </span>
                   </button>
                 ))}
               </div>
@@ -1451,6 +1666,89 @@ function App() {
                 </>
               )}
 
+              {result?.kind === 'rnn' && (
+                <>
+                  <section aria-label="RNN temperature metrics" className="ann-summary rnn-summary">
+                    <article>
+                      <span>NEXT-DAY PREDICTION</span>
+                      <strong>{result.data.next_temperature.toFixed(2)} °C</strong>
+                    </article>
+                    <article>
+                      <span>RMSE</span>
+                      <strong>{result.data.rmse.toFixed(3)}</strong>
+                    </article>
+                    <article>
+                      <span>MAE</span>
+                      <strong>{result.data.mae.toFixed(3)}</strong>
+                    </article>
+                  </section>
+
+                  <section
+                    aria-label="RNN temperature chart"
+                    className="chart-grid expanded-chart-grid"
+                  >
+                    <LineChart
+                      imageUrl={result.data.chart_url}
+                      title="Temperature predictions"
+                    />
+                  </section>
+
+                  <section className="result-panel">
+                    <div className="result-panel-heading">
+                      <h2>Dataset sequence</h2>
+                      <span>
+                        {result.data.total_records} records ·{' '}
+                        {result.data.sequence_length}-day input
+                      </span>
+                    </div>
+                    <table className="result-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Sequence position</th>
+                          <th scope="col">Minimum temperature (°C)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.data.recent_values.map((value, index) => (
+                          <tr key={`${index}-${value}`}>
+                            <td>Day {index + 1}</td>
+                            <td>{value.toFixed(1)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </section>
+
+                  <section className="result-panel">
+                    <div className="result-panel-heading">
+                      <h2>Test predictions</h2>
+                      <span>
+                        {result.data.train_records} train ·{' '}
+                        {result.data.test_records} test
+                      </span>
+                    </div>
+                    <table className="result-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Test day</th>
+                          <th scope="col">Actual (°C)</th>
+                          <th scope="col">Predicted (°C)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.data.predictions.map((row) => (
+                          <tr key={row.index}>
+                            <td>{row.index}</td>
+                            <td>{row.actual.toFixed(2)}</td>
+                            <td>{row.predicted.toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </section>
+                </>
+              )}
+
               {result?.kind === 'ann' && (
                 <>
                   <section className="ann-summary">
@@ -1484,7 +1782,10 @@ function App() {
                     </div>
                   </section>
 
-                  <section aria-label="ANN training graphs" className="chart-grid">
+                  <section
+                    aria-label="ANN training graphs"
+                    className="chart-grid expanded-chart-grid"
+                  >
                     <LineChart
                       imageUrl={result.data.chart_urls.loss}
                       title="Training loss"
@@ -1621,7 +1922,7 @@ function App() {
 
                   <section
                     aria-label={`${result.data.model} training graphs`}
-                    className="chart-grid"
+                    className={`chart-grid${['LSTM', 'GRU', 'CNN', 'ResNet', 'ConvNext', 'EfficientNet'].includes(result.data.model) ? ' expanded-chart-grid' : ''}`}
                   >
                     <LineChart
                       imageUrl={result.data.chart_urls.loss}

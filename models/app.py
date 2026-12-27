@@ -545,6 +545,27 @@ def predict_image():
     )
 
 
+@app.get("/api/rnn")
+def rnn():
+    try:
+        rnn_module = importlib.import_module(".rnn", package=__package__)
+        chart_filename = "rnn_temperature_predictions.png"
+        result = rnn_module.run_rnn(CHARTS_DIR / chart_filename)
+        result["chart_url"] = url_for("chart_file", filename=chart_filename)
+        return jsonify(result)
+    except ModuleNotFoundError as error:
+        return jsonify(
+            {
+                "error": (
+                    f"Missing dependency '{error.name}'. "
+                    "Install the project requirements and try again."
+                )
+            }
+        ), 503
+    except FileNotFoundError as error:
+        return jsonify({"error": str(error)}), 404
+
+
 @app.errorhandler(413)
 def request_entity_too_large(_error):
     return jsonify({"error": "The image must be 10 MB or smaller"}), 413
