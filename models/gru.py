@@ -1,35 +1,107 @@
+import csv
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
 
-if __package__:
-    from .rnn import (
-        EPOCHS,
-        HIDDEN_SIZE,
-        LEARNING_RATE,
-        SEQ_LENGTH,
-        _get_pyplot,
-        load_dataset,
-        predict_future_temperature,
-        prepare_tensors,
-        split_data,
-        train_model,
+SEQ_LENGTH = 7
+HIDDEN_SIZE = 16
+EPOCHS = 20
+BATCH_SIZE = 32
+LEARNING_RATE = 0.001
+torch.manual_seed(42)
+np.random.seed(42)
+
+
+def _get_pyplot():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
+def load_dataset():
+    csv_path = (
+        Path(__file__).resolve().parent.parent
+        / "static"
+        / "daily-min-temperatures.csv"
     )
-else:
-    from rnn import (
-        EPOCHS,
-        HIDDEN_SIZE,
-        LEARNING_RATE,
-        SEQ_LENGTH,
-        _get_pyplot,
-        load_dataset,
-        predict_future_temperature,
-        prepare_tensors,
-        split_data,
-        train_model,
+    with csv_path.open(newline="", encoding="utf-8") as dataset_file:
+        rows = list(csv.DictReader(dataset_file))
+    data = np.asarray([float(row["Temp"]) for row in rows], dtype=np.float32)
+    print("Dataset:")
+    print(rows[:5])
+    print("\nTotal records:", len(data))
+    return data
+
+
+def split_data(data):
+    split = int(len(data) * 0.8)
+    return data[:split], data[split:]
+
+
+def create_sequences(data):
+    X, y = [], []
+    for index in range(len(data) - SEQ_LENGTH):
+        X.append(data[index:index + SEQ_LENGTH])
+        y.append(data[index + SEQ_LENGTH])
+    return np.array(X), np.array(y)
+
+
+def prepare_tensors(train_data, test_data):
+    X_train, y_train = create_sequences(train_data)
+    test_input = np.concatenate((train_data[-SEQ_LENGTH:], test_data))
+    X_test, y_test = create_sequences(test_input)
+    X_train = torch.tensor(X_train, dtype=torch.float32).unsqueeze(-1)
+    y_train = torch.tensor(y_train, dtype=torch.float32).unsqueeze(-1)
+    X_test = torch.tensor(X_test, dtype=torch.float32).unsqueeze(-1)
+    y_test = torch.tensor(y_test, dtype=torch.float32).unsqueeze(-1)
+    train_dataset = TensorDataset(X_train, y_train)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
     )
+    return train_loader, X_test, y_test
+
+
+def train_model(recurrent, fc, optimizer, criterion, train_loader):
+    for epoch in range(EPOCHS):
+        recurrent.train()
+        fc.train()
+        total_loss = 0
+        for X_batch, y_batch in train_loader:
+            optimizer.zero_grad()
+            output, _ = recurrent(X_batch)
+            prediction = fc(output[:, -1, :])
+            loss = criterion(prediction, y_batch)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+        print(
+            f"Epoch {epoch + 1}/{EPOCHS}, "
+            f"Loss: {total_loss / len(train_loader):.4f}"
+        )
+
+
+def predict_future_temperature(recurrent, fc, recent_data):
+    input_data = torch.tensor(
+        recent_data[-SEQ_LENGTH:],
+        dtype=torch.float32,
+    ).unsqueeze(0).unsqueeze(-1)
+    recurrent.eval()
+    fc.eval()
+    with torch.no_grad():
+        output, _ = recurrent(input_data)
+        prediction = fc(output[:, -1, :])
+    predicted_temp = prediction.item()
+    print("\nPredicted Next-Day Temperature:")
+    print(f"{predicted_temp:.2f} C")
+    return predicted_temp
 
 
 def build_gru():
