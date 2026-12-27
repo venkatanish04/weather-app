@@ -1,136 +1,130 @@
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import classification_report
-from torch.utils.data import DataLoader, Subset
-from torchvision import datasets, transforms
 
-DATASET_PATH = Path(__file__).resolve().parent.parent / "Multi-class Weather Dataset"
-IMG_SIZE = 64
-HIDDEN_SIZE = 64
-EPOCHS = 10
-BATCH_SIZE = 32
-LEARNING_RATE = 0.001
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def load_data():
-    transform = transforms.Compose([
-        transforms.Resize((IMG_SIZE, IMG_SIZE)),
-        transforms.ToTensor(),
-        transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-    ])
-    dataset = datasets.ImageFolder(DATASET_PATH, transform=transform)
-    class_indices = [[] for _ in dataset.classes]
-    for index, (_, label) in enumerate(dataset.samples):
-        class_indices[label].append(index)
-
-    generator = torch.Generator().manual_seed(42)
-    train_indices, test_indices = [], []
-    for indices in class_indices:
-        permutation = torch.randperm(len(indices), generator=generator).tolist()
-        split_index = int(0.8 * len(indices))
-        train_indices.extend(indices[position] for position in permutation[:split_index])
-        test_indices.extend(indices[position] for position in permutation[split_index:])
-
-    train_loader = DataLoader(
-        Subset(dataset, train_indices),
-        batch_size=BATCH_SIZE,
-        shuffle=True,
+if __package__:
+    from .rnn import (
+        EPOCHS,
+        HIDDEN_SIZE,
+        LEARNING_RATE,
+        SEQ_LENGTH,
+        _get_pyplot,
+        load_dataset,
+        predict_future_temperature,
+        prepare_tensors,
+        split_data,
+        train_model,
     )
-    test_loader = DataLoader(
-        Subset(dataset, test_indices),
-        batch_size=BATCH_SIZE,
-        shuffle=False,
+else:
+    from rnn import (
+        EPOCHS,
+        HIDDEN_SIZE,
+        LEARNING_RATE,
+        SEQ_LENGTH,
+        _get_pyplot,
+        load_dataset,
+        predict_future_temperature,
+        prepare_tensors,
+        split_data,
+        train_model,
     )
-    print("Classes:", dataset.classes)
-    print(f"Training images: {len(train_indices)}, Testing images: {len(test_indices)}")
-    return train_loader, test_loader, dataset.classes
 
 
-class WeatherLSTMClassifier(nn.Module):
-    def __init__(self, num_classes):
-        super().__init__()
-        self.lstm = nn.LSTM(
-            input_size=3 * IMG_SIZE,
-            hidden_size=HIDDEN_SIZE,
-            batch_first=True,
-        )
-        self.classifier = nn.Linear(HIDDEN_SIZE, num_classes)
-
-    def forward(self, images):
-        batch_size, _, height, _ = images.shape
-        rows = images.permute(0, 2, 1, 3).reshape(batch_size, height, -1)
-        outputs, _ = self.lstm(rows)
-        return self.classifier(outputs[:, -1, :])
+def build_lstm():
+    lstm = nn.LSTM(
+        input_size=1,
+        hidden_size=HIDDEN_SIZE,
+        batch_first=True,
+    )
+    fc = nn.Linear(HIDDEN_SIZE, 1)
+    optimizer = torch.optim.Adam(
+        list(lstm.parameters()) + list(fc.parameters()),
+        lr=LEARNING_RATE,
+    )
+    criterion = nn.MSELoss()
+    return lstm, fc, optimizer, criterion
 
 
-def build_model(num_classes):
-    model = WeatherLSTMClassifier(num_classes)
-    criterion = nn.CrossEntropyLoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
-    return model, criterion, optimizer
+def run_lstm(chart_path=None):
+    data = load_dataset()
+    train_data, test_data = split_data(data)
+    train_loader, X_test, y_test = prepare_tensors(train_data, test_data)
+    lstm, fc, optimizer, criterion = build_lstm()
+    train_model(lstm, fc, optimizer, criterion, train_loader)
 
-
-def train_model(model, train_loader, criterion, optimizer):
-    losses, accuracies = [], []
-    for epoch in range(EPOCHS):
-        model.train()
-        total_loss, correct, total = 0.0, 0, 0
-        for images, labels in train_loader:
-            images, labels = images.to(DEVICE), labels.to(DEVICE)
-            outputs = model(images)
-            loss = criterion(outputs, labels)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-
-            total_loss += loss.item() * labels.size(0)
-            correct += (outputs.argmax(1) == labels).sum().item()
-            total += labels.size(0)
-
-        losses.append(total_loss / total)
-        accuracies.append(correct / total)
-        print(
-            f"Epoch {epoch + 1}/{EPOCHS}, "
-            f"Loss: {losses[-1]:.4f}, Accuracy: {accuracies[-1]:.4f}"
-        )
-    return losses, accuracies
-
-
-def evaluate_model(model, test_loader, class_names):
-    model.eval()
-    predictions, labels = [], []
+    lstm.eval()
+    fc.eval()
     with torch.no_grad():
-        for images, batch_labels in test_loader:
-            outputs = model(images.to(DEVICE))
-            predictions.append(outputs.argmax(1).cpu())
-            labels.append(batch_labels)
+        output, _ = lstm(X_test)
+        predictions = fc(output[:, -1, :]).numpy().flatten()
+    actual = y_test.numpy().flatten()
 
-    predictions = torch.cat(predictions)
-    labels = torch.cat(labels)
-    accuracy = (predictions == labels).float().mean().item()
-    print(f"Test accuracy: {accuracy * 100:.2f}%")
-    print(classification_report(
-        labels.numpy(),
-        predictions.numpy(),
-        labels=list(range(len(class_names))),
-        target_names=class_names,
-        digits=3,
-        zero_division=0,
-    ))
-    return predictions, labels
+    mse = float(np.mean((actual - predictions) ** 2))
+    rmse = float(np.sqrt(mse))
+    mae = float(np.mean(np.abs(actual - predictions)))
+    next_temperature = predict_future_temperature(lstm, fc, data)
+    prediction_rows = [
+        {
+            "index": index + 1,
+            "actual": float(actual_value),
+            "predicted": float(predicted_value),
+        }
+        for index, (actual_value, predicted_value) in enumerate(
+            zip(actual[:20], predictions[:20])
+        )
+    ]
+
+    if chart_path is not None:
+        plt = _get_pyplot()
+        chart_path = Path(chart_path)
+        chart_path.parent.mkdir(parents=True, exist_ok=True)
+        plt.figure(figsize=(16, 7))
+        plt.plot(
+            actual,
+            label="Actual Temperature",
+            color="#2f6f62",
+            linewidth=1.8,
+        )
+        plt.plot(
+            predictions,
+            label="Predicted Temperature",
+            color="#d48a57",
+            linewidth=1.8,
+        )
+        plt.xlabel("Test Day", fontsize=14)
+        plt.ylabel("Minimum Temperature (C)", fontsize=14)
+        plt.title("LSTM - Temperature Prediction", fontsize=17)
+        plt.tick_params(axis="both", labelsize=12)
+        plt.legend(fontsize=12)
+        plt.tight_layout()
+        plt.savefig(chart_path, dpi=180)
+        plt.close()
+
+    return {
+        "model": "LSTM",
+        "sequence_length": SEQ_LENGTH,
+        "total_records": int(len(data)),
+        "train_records": int(len(train_data)),
+        "test_records": int(len(test_data)),
+        "epochs": EPOCHS,
+        "recent_values": [float(value) for value in data[-SEQ_LENGTH:]],
+        "next_temperature": float(next_temperature),
+        "mse": mse,
+        "rmse": rmse,
+        "mae": mae,
+        "predictions": prediction_rows,
+    }
 
 
 def main():
-    torch.manual_seed(42)
-    train_loader, test_loader, class_names = load_data()
-    model, criterion, optimizer = build_model(len(class_names))
-    model.to(DEVICE)
-    print(model)
-    train_model(model, train_loader, criterion, optimizer)
-    evaluate_model(model, test_loader, class_names)
+    result = run_lstm()
+    print("\nPerformance Metrics")
+    print("-------------------------")
+    print("MSE :", result["mse"])
+    print("RMSE:", result["rmse"])
+    print("MAE :", result["mae"])
 
 
 if __name__ == "__main__":

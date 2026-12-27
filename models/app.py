@@ -25,8 +25,6 @@ PREDICTION_MODEL_CONFIG = {
     "resnet18": ("resnet18", "ResNet"),
     "efficientnet": ("efficientnet", "EfficientNet"),
     "convnext": ("convnext", "ConvNext"),
-    "lstm": ("lstm", "LSTM"),
-    "gru": ("gru", "GRU"),
 }
 PREDICTION_MODEL_CACHE = {}
 PREDICTION_MODEL_LOCK = Lock()
@@ -566,6 +564,40 @@ def rnn():
         return jsonify({"error": str(error)}), 404
 
 
+def _run_temperature_model(module_name):
+    try:
+        model_module = importlib.import_module(
+            f".{module_name}", package=__package__
+        )
+        chart_filename = f"{module_name}_temperature_predictions.png"
+        result = getattr(model_module, f"run_{module_name}")(
+            CHARTS_DIR / chart_filename
+        )
+        result["chart_url"] = url_for("chart_file", filename=chart_filename)
+        return jsonify(result)
+    except ModuleNotFoundError as error:
+        return jsonify(
+            {
+                "error": (
+                    f"Missing dependency '{error.name}'. "
+                    "Install the project requirements and try again."
+                )
+            }
+        ), 503
+    except FileNotFoundError as error:
+        return jsonify({"error": str(error)}), 404
+
+
+@app.get("/api/lstm")
+def lstm():
+    return _run_temperature_model("lstm")
+
+
+@app.get("/api/gru")
+def gru():
+    return _run_temperature_model("gru")
+
+
 @app.errorhandler(413)
 def request_entity_too_large(_error):
     return jsonify({"error": "The image must be 10 MB or smaller"}), 413
@@ -841,16 +873,6 @@ def efficientnet():
 @app.get("/api/cnn")
 def cnn():
     return _run_transfer_model("cnn", "CNN")
-
-
-@app.get("/api/lstm")
-def lstm():
-    return _run_transfer_model("lstm", "LSTM")
-
-
-@app.get("/api/gru")
-def gru():
-    return _run_transfer_model("gru", "GRU")
 
 
 def _run_ann_model():

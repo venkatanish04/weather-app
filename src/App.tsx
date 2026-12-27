@@ -14,8 +14,6 @@ type PredictionModel =
   | 'resnet18'
   | 'efficientnet'
   | 'convnext'
-  | 'lstm'
-  | 'gru'
 
 type ModelSelection =
   | 'and'
@@ -87,22 +85,6 @@ const predictionModels: {
     inputSize: '224 × 224',
     description: 'Modern convolutional model',
     preprocessing: 'ImageNet normalization',
-  },
-  {
-    id: 'lstm',
-    name: 'LSTM',
-    shortName: 'L',
-    inputSize: '64 × 64',
-    description: 'Recurrent image-row classifier',
-    preprocessing: 'Scaled to [-1, 1]',
-  },
-  {
-    id: 'gru',
-    name: 'GRU',
-    shortName: 'G',
-    inputSize: '64 × 64',
-    description: 'Gated recurrent image-row classifier',
-    preprocessing: 'Scaled to [-1, 1]',
   },
 ]
 
@@ -195,7 +177,7 @@ type RnnPredictionRow = {
   predicted: number
 }
 
-type RnnResult = {
+type TemperatureForecastResult = {
   model: string
   sequence_length: number
   total_records: number
@@ -216,7 +198,7 @@ type ModelResult =
   | { kind: 'xor'; data: XorResult }
   | { kind: 'ann'; data: AnnResult }
   | { kind: 'vision'; data: VisionModelResult }
-  | { kind: 'rnn'; data: RnnResult }
+  | { kind: 'forecast'; data: TemperatureForecastResult }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -365,7 +347,9 @@ function isVisionModelResult(value: unknown): value is VisionModelResult {
   )
 }
 
-function isRnnResult(value: unknown): value is RnnResult {
+function isTemperatureForecastResult(
+  value: unknown,
+): value is TemperatureForecastResult {
   return (
     isRecord(value) &&
     typeof value.model === 'string' &&
@@ -751,6 +735,10 @@ function App() {
         rnn: '/api/rnn',
       }
       const response = await fetch(endpoints[model])
+      const contentType = response.headers.get('content-type') ?? ''
+      if (!contentType.toLowerCase().includes('application/json')) {
+        throw new Error('The Flask API returned a non-JSON response')
+      }
       const payload: unknown = await response.json()
 
       if (!response.ok) {
@@ -775,12 +763,12 @@ function App() {
         if (requestId === modelTestRequestId.current) {
           setResult({ kind: 'xor', data: payload })
         }
-      } else if (model === 'rnn') {
-        if (!isRnnResult(payload)) {
-          throw new Error('The server returned an invalid RNN result')
+      } else if (model === 'rnn' || model === 'lstm' || model === 'gru') {
+        if (!isTemperatureForecastResult(payload)) {
+          throw new Error('The server returned an invalid temperature forecast')
         }
         if (requestId === modelTestRequestId.current) {
-          setResult({ kind: 'rnn', data: payload })
+          setResult({ kind: 'forecast', data: payload })
         }
       } else if (model === 'ann') {
         if (!isAnnResult(payload)) {
@@ -1548,8 +1536,11 @@ function App() {
               )}
               {!isLoading && !result && !error && (
                 <p className="status-message">
-                  The first test trains and saves this model. Later tests
-                  recompute metrics without retraining.
+                  {selectedModel === 'rnn' ||
+                  selectedModel === 'lstm' ||
+                  selectedModel === 'gru'
+                    ? 'Each test trains a temperature forecasting model on the daily temperature dataset.'
+                    : 'The first test trains and saves this model. Later tests recompute metrics without retraining.'}
                 </p>
               )}
 
@@ -1666,9 +1657,9 @@ function App() {
                 </>
               )}
 
-              {result?.kind === 'rnn' && (
+              {result?.kind === 'forecast' && (
                 <>
-                  <section aria-label="RNN temperature metrics" className="ann-summary rnn-summary">
+                  <section aria-label="Temperature forecast metrics" className="ann-summary rnn-summary">
                     <article>
                       <span>NEXT-DAY PREDICTION</span>
                       <strong>{result.data.next_temperature.toFixed(2)} °C</strong>
@@ -1684,7 +1675,7 @@ function App() {
                   </section>
 
                   <section
-                    aria-label="RNN temperature chart"
+                    aria-label={`${result.data.model} temperature chart`}
                     className="chart-grid expanded-chart-grid"
                   >
                     <LineChart
