@@ -27,7 +27,7 @@ def _get_pyplot():
 def load_dataset():
     csv_path = (
         Path(__file__).resolve().parent.parent
-        / "static"
+        / "datasets"
         / "daily-min-temperatures.csv"
     )
     with csv_path.open(newline="", encoding="utf-8") as dataset_file:

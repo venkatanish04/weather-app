@@ -27,7 +27,7 @@ def _get_pyplot():
 def load_dataset():
     csv_path = (
         Path(__file__).resolve().parent.parent
-        / "static"
+        / "datasets"
         / "daily-min-temperatures.csv"
     )
     with csv_path.open(newline="", encoding="utf-8") as dataset_file:
@@ -102,7 +102,6 @@ def predict_future_temperature(recurrent, fc, recent_data):
     print("\nPredicted Next-Day Temperature:")
     print(f"{predicted_temp:.2f} C")
     return predicted_temp
-
 
 def build_lstm():
     lstm = nn.LSTM(

@@ -8,7 +8,7 @@ from torchvision import datasets, transforms
 import matplotlib.pyplot as plt
 from sklearn.metrics import confusion_matrix, classification_report
 
-DATASET_PATH = Path(__file__).resolve().parent.parent / "Multi-class Weather Dataset"
+DATASET_PATH = Path(__file__).resolve().parent.parent / "datasets" / "Multi-class Weather Dataset"
 IMG_SIZE = 64
 EPOCHS = 10
 LR = 0.001

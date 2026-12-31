@@ -7,7 +7,7 @@ from torchvision import datasets, transforms, models
 from torch.utils.data import DataLoader, Subset, TensorDataset
 from sklearn.metrics import classification_report
 
-DATASET_PATH = Path(__file__).resolve().parent.parent / "Multi-class Weather Dataset"
+DATASET_PATH = Path(__file__).resolve().parent.parent / "datasets" / "Multi-class Weather Dataset"
 TRAIN_PERCENT = 0.80
 DATA_PERCENT = 0.20
 BATCH_SIZE = 32

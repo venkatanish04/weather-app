@@ -15,7 +15,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .model-cache/
-Multi-class Weather Dataset/
+datasets/Multi-class Weather Dataset/
 static/charts/ann_sample_*.jpg
 
 # Editor directories and files
